@@ -441,9 +441,53 @@ impl State {
 #[derive(Default)]
 struct InkMetrics {
     glyphs: FxHashMap<cryoglyph::CacheKey, Option<(i32, i32)>>,
+    cap_glyphs: FxHashMap<(cryoglyph::fontdb::ID, cryoglyph::Weight), Option<u16>>,
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}'
+            | '\u{2E80}'..='\u{2FFF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3100}'..='\u{318F}'
+            | '\u{31A0}'..='\u{31BF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{323AF}'
+    )
 }
 
 impl InkMetrics {
+    fn glyph_ink(
+        &mut self,
+        fonts: &mut cryoglyph::FontSystem,
+        rasterizer: &mut cryoglyph::SwashCache,
+        cache_key: cryoglyph::CacheKey,
+    ) -> Option<(i32, i32)> {
+        *self.glyphs.entry(cache_key).or_insert_with(|| {
+            let image = rasterizer.get_image_uncached(fonts, cache_key)?;
+            let placement = image.placement;
+            (placement.height > 0).then_some((-placement.top, placement.height as i32))
+        })
+    }
+
+    fn cap_glyph_id(
+        &mut self,
+        fonts: &mut cryoglyph::FontSystem,
+        font_id: cryoglyph::fontdb::ID,
+        weight: cryoglyph::Weight,
+    ) -> Option<u16> {
+        *self.cap_glyphs.entry((font_id, weight)).or_insert_with(|| {
+            let font = fonts.get_font(font_id, weight)?;
+            let id = font.as_swash().charmap().map('H');
+            (id != 0).then_some(id)
+        })
+    }
+
     fn center_y(
         &mut self,
         buffer: &cryoglyph::Buffer,
@@ -459,23 +503,53 @@ impl InkMetrics {
         }
 
         let baseline = (line.line_y * scale).round() as i32;
-        let mut top = i32::MAX;
-        let mut bottom = i32::MIN;
+        let mut optical_top = i32::MAX;
+        let mut optical_bottom = i32::MIN;
+        let mut ink_top = i32::MAX;
+        let mut ink_bottom = i32::MIN;
+
         for glyph in line.glyphs {
+            let glyph_offset = (glyph.y - glyph.y_offset * glyph.font_size) * scale;
+            let glyph_baseline = baseline + (glyph_offset + 0.5).floor() as i32;
             let physical = glyph.physical((x, 0.0), scale);
-            let ink = self.glyphs.entry(physical.cache_key).or_insert_with(|| {
-                let image = rasterizer.get_image_uncached(fonts, physical.cache_key)?;
-                let placement = image.placement;
-                (placement.height > 0).then_some((-placement.top, placement.height as i32))
-            });
-            if let Some((offset, height)) = *ink {
-                let glyph_offset = (glyph.y - glyph.y_offset * glyph.font_size) * scale;
-                let y = baseline + (glyph_offset + 0.5).floor() as i32 + offset;
-                top = top.min(y);
-                bottom = bottom.max(y + height);
+            let slice = line.text.get(glyph.start..glyph.end).unwrap_or("");
+            let has_cjk = slice.chars().any(is_cjk_char);
+            let has_alnum = !has_cjk && slice.chars().any(char::is_alphanumeric);
+
+            if has_alnum
+                && let Some(cap_id) = self.cap_glyph_id(fonts, glyph.font_id, glyph.font_weight)
+            {
+                let mut cap_key = physical.cache_key;
+                cap_key.glyph_id = cap_id;
+                cap_key.x_bin = cryoglyph::SubpixelBin::Zero;
+                cap_key.y_bin = cryoglyph::SubpixelBin::Zero;
+                if let Some((offset, height)) = self.glyph_ink(fonts, rasterizer, cap_key) {
+                    let y = glyph_baseline + offset;
+                    optical_top = optical_top.min(y);
+                    optical_bottom = optical_bottom.max(y + height);
+                    continue;
+                }
+            }
+
+            if let Some((offset, height)) = self.glyph_ink(fonts, rasterizer, physical.cache_key) {
+                let y = glyph_baseline + offset;
+                if has_cjk || has_alnum {
+                    optical_top = optical_top.min(y);
+                    optical_bottom = optical_bottom.max(y + height);
+                } else {
+                    ink_top = ink_top.min(y);
+                    ink_bottom = ink_bottom.max(y + height);
+                }
             }
         }
-        (top < bottom).then(|| (top + bottom) as f32 * 0.5)
+
+        if optical_top < optical_bottom {
+            Some((optical_top + optical_bottom) as f32 * 0.5)
+        } else if ink_top < ink_bottom {
+            Some((ink_top + ink_bottom) as f32 * 0.5)
+        } else {
+            None
+        }
     }
 }
 

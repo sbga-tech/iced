@@ -57,7 +57,8 @@ pub use engine::Engine;
 pub use layer::Layer;
 pub use primitive::Primitive;
 
-/// Center single-line, vertically centered text using its rasterized glyphs.
+/// Center single-line, vertically centered text optically using font cap-height
+/// for alphanumeric runs and rasterized glyph bounds for CJK and symbol runs.
 pub fn enable_text_ink_centering() {
     text::CENTER_TEXT_INK.store(true, std::sync::atomic::Ordering::Relaxed);
 }

@@ -5,7 +5,71 @@ use crate::core::renderer;
 use crate::graphics::color;
 use crate::graphics::compositor;
 use crate::graphics::{self, Antialiasing, Shell, Viewport};
+use crate::core::time::{Duration, Instant};
 use crate::{Engine, Renderer};
+use std::cell::Cell;
+use std::sync::OnceLock;
+
+type SurfaceWindowObserver = fn(&dyn std::any::Any);
+
+static ADAPTER_DESCRIPTION: OnceLock<String> = OnceLock::new();
+
+/// Selected wgpu adapter name, backend, device type and driver description.
+pub fn adapter_description() -> Option<&'static str> {
+    ADAPTER_DESCRIPTION.get().map(String::as_str)
+}
+
+thread_local! {
+    static RECORD_PRESENT: Cell<Option<u64>> = const { Cell::new(None) };
+    static PRESENT_TIMING: Cell<Option<(u64, Option<PresentTiming>)>> = const { Cell::new(None) };
+    static PRESENT_SEQUENCE: Cell<u64> = const { Cell::new(0) };
+    static SURFACE_WINDOW_OBSERVER: Cell<Option<SurfaceWindowObserver>> = const { Cell::new(None) };
+}
+
+/// Monotonic count of completed swapchain `present()` calls on this window thread.
+pub fn present_sequence() -> u64 {
+    PRESENT_SEQUENCE.get()
+}
+
+/// Observes the window handle passed by the shell to each surface on this thread.
+pub fn observe_surface_windows(observer: fn(&dyn std::any::Any)) {
+    SURFACE_WINDOW_OBSERVER.set(Some(observer));
+}
+
+/// Host timestamps for an acquired and submitted surface frame.
+#[derive(Debug, Clone, Copy)]
+pub struct PresentTiming {
+    pub size: [u32; 2],
+    pub acquire: Duration,
+    pub submit: Duration,
+    pub present_at: Instant,
+    pub present_done_at: Instant,
+    pub present: Duration,
+    pub present_mode: Option<wgpu::PresentMode>,
+}
+
+/// Requests timing for the next surface frame on this window thread.
+pub fn record_next_present() {
+    record_present_for(0);
+}
+
+/// Associates the next surface attempt with the redraw that requested it.
+pub fn record_present_for(redraw: u64) {
+    PRESENT_TIMING.set(None);
+    RECORD_PRESENT.set(Some(redraw));
+}
+
+/// Takes the timing of the most recent recorded surface attempt.
+pub fn take_present_timing() -> Option<PresentTiming> {
+    take_present_result().and_then(|(_, timing)| timing)
+}
+
+/// A completed surface attempt, with no timing if acquisition failed.
+pub fn take_present_result() -> Option<(u64, Option<PresentTiming>)> {
+    RECORD_PRESENT.set(None);
+    PRESENT_TIMING.take()
+}
+
 
 /// A window graphics backend for iced powered by `wgpu`.
 pub struct Compositor {
@@ -83,7 +147,7 @@ impl Compositor {
             .ok();
 
         let power_preference = match settings.power_preference {
-            backend::PowerPreference::None => wgpu::PowerPreference::None,
+            backend::PowerPreference::None => wgpu::PowerPreference::HighPerformance,
             backend::PowerPreference::LowPower => wgpu::PowerPreference::LowPower,
             backend::PowerPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
         };
@@ -160,17 +224,22 @@ impl Compositor {
             wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
         ];
 
+        #[cfg(not(target_arch = "wasm32"))]
         let limits = limits.into_iter().map(|limits| wgpu::Limits {
-            max_non_sampler_bindings: 2048,
+            // The window device is also used by the CHUNITHM field model pipeline.
+            max_bind_groups: 6,
+            max_sampled_textures_per_shader_stage: 28,
+            max_samplers_per_shader_stage: 22,
             ..limits
         });
 
-        // Request SHADER_F16 only if the adapter supports it (e.g., not available in WebGL2)
-        let required_features = if adapter.features().contains(wgpu::Features::SHADER_F16) {
-            wgpu::Features::SHADER_F16
-        } else {
-            wgpu::Features::empty()
-        };
+        let required_features = adapter.features()
+            & (wgpu::Features::SHADER_F16
+                | wgpu::Features::TEXTURE_COMPRESSION_BC
+                | wgpu::Features::FLOAT32_FILTERABLE
+                | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER
+                | wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
 
         let mut errors = Vec::new();
 
@@ -188,6 +257,11 @@ impl Compositor {
 
             match result {
                 Ok((device, queue)) => {
+                    let info = adapter.get_info();
+                    let _ = ADAPTER_DESCRIPTION.set(format!(
+                        "{} ({:?}, {:?}; driver={} {})",
+                        info.name, info.backend, info.device_type, info.driver, info.driver_info,
+                    ));
                     let engine = Engine::new(
                         &adapter,
                         device,
@@ -234,8 +308,27 @@ pub fn present(
     background_color: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
-    match surface.get_current_texture() {
+    present_with_mode(renderer, surface, viewport, background_color, on_pre_present, None)
+}
+
+fn present_with_mode(
+    renderer: &mut Renderer,
+    surface: &mut wgpu::Surface<'static>,
+    viewport: &Viewport,
+    background_color: Color,
+    on_pre_present: impl FnOnce(),
+    present_mode: Option<wgpu::PresentMode>,
+) -> Result<(), compositor::SurfaceError> {
+    let redraw = RECORD_PRESENT.take();
+    let acquire_started = redraw.map(|_| Instant::now());
+    let frame = surface.get_current_texture();
+    if let Some(redraw) = redraw {
+        PRESENT_TIMING.set(Some((redraw, None)));
+    }
+    match frame {
         wgpu::CurrentSurfaceTexture::Success(frame) => {
+            let acquired = acquire_started.map(|_| Instant::now());
+            let size = [frame.texture.width(), frame.texture.height()];
             let view = &frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -247,9 +340,25 @@ pub fn present(
                 viewport,
             );
 
-            // Present the frame
+            let submitted = acquired.map(|_| Instant::now());
             on_pre_present();
+            let present_at = submitted.map(|_| Instant::now());
             renderer.engine.queue.present(frame);
+            PRESENT_SEQUENCE.set(PRESENT_SEQUENCE.get().wrapping_add(1));
+            if let (Some(redraw), Some(start), Some(acquired), Some(submitted), Some(at)) =
+                (redraw, acquire_started, acquired, submitted, present_at)
+            {
+                let done = Instant::now();
+                PRESENT_TIMING.set(Some((redraw, Some(PresentTiming {
+                    size,
+                    acquire: acquired - start,
+                    submit: submitted - acquired,
+                    present_at: at,
+                    present_done_at: done,
+                    present: done - at,
+                    present_mode,
+                }))));
+            }
 
             Ok(())
         }
@@ -300,6 +409,9 @@ impl graphics::Compositor for Compositor {
     }
 
     fn create_surface(&mut self, window: impl compositor::Window) -> Self::Surface {
+        if let Some(observer) = SURFACE_WINDOW_OBSERVER.get() {
+            observer(&window);
+        }
         self.instance
             .create_surface(wgpu::SurfaceTarget::Window(Box::new(window)))
             .expect("Create surface")
@@ -339,12 +451,13 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
-        present(
+        present_with_mode(
             renderer,
             surface,
             viewport,
             background_color,
             on_pre_present,
+            Some(self.settings.present_mode),
         )
     }
 
@@ -408,7 +521,7 @@ impl From<backend::Settings> for Settings {
 
         Self {
             present_mode: if settings.vsync {
-                wgpu::PresentMode::AutoVsync
+                wgpu::PresentMode::Fifo
             } else {
                 wgpu::PresentMode::AutoNoVsync
             },

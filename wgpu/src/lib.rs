@@ -57,6 +57,12 @@ pub use engine::Engine;
 pub use layer::Layer;
 pub use primitive::Primitive;
 
+/// Center single-line, vertically centered text using its rasterized glyphs.
+pub fn enable_text_ink_centering() {
+    text::CENTER_TEXT_INK.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+
 #[cfg(feature = "geometry")]
 pub use geometry::Geometry;
 
@@ -914,7 +920,7 @@ impl renderer::Headless for Renderer {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("iced_wgpu [headless]"),
-                required_features: wgpu::Features::empty(),
+                required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
                 required_limits: wgpu::Limits {
                     max_bind_groups: 2,
                     ..wgpu::Limits::default()

@@ -9,10 +9,12 @@ use crate::nudge;
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
-use std::sync::atomic::{self, AtomicU64};
+use std::sync::atomic::{self, AtomicBool, AtomicU64};
 use std::sync::{self, Arc, RwLock};
 
 pub use crate::graphics::Text;
+
+pub(crate) static CENTER_TEXT_INK: AtomicBool = AtomicBool::new(false);
 
 const COLOR_MODE: cryoglyph::ColorMode = if color::GAMMA_CORRECTION {
     cryoglyph::ColorMode::Accurate
@@ -157,6 +159,7 @@ impl Storage {
                             &cache.text,
                             bounds,
                             new_transformation,
+                            None,
                         );
                     }
 
@@ -193,6 +196,7 @@ impl Storage {
                         &cache.text,
                         bounds,
                         new_transformation,
+                        None,
                     );
                 }
 
@@ -302,6 +306,7 @@ pub struct State {
     renderers: Vec<cryoglyph::TextRenderer>,
     prepare_layer: usize,
     cache: BufferCache,
+    ink_metrics: InkMetrics,
     storage: Storage,
 }
 
@@ -350,6 +355,9 @@ impl State {
                         text,
                         layer_bounds * layer_transformation,
                         layer_transformation * *transformation,
+                        CENTER_TEXT_INK
+                            .load(atomic::Ordering::Relaxed)
+                            .then_some(&mut self.ink_metrics),
                     );
 
                     match result {
@@ -430,6 +438,47 @@ impl State {
     }
 }
 
+#[derive(Default)]
+struct InkMetrics {
+    glyphs: FxHashMap<cryoglyph::CacheKey, Option<(i32, i32)>>,
+}
+
+impl InkMetrics {
+    fn center_y(
+        &mut self,
+        buffer: &cryoglyph::Buffer,
+        fonts: &mut cryoglyph::FontSystem,
+        rasterizer: &mut cryoglyph::SwashCache,
+        x: f32,
+        scale: f32,
+    ) -> Option<f32> {
+        let mut runs = buffer.layout_runs();
+        let line = runs.next()?;
+        if runs.next().is_some() {
+            return None;
+        }
+
+        let baseline = (line.line_y * scale).round() as i32;
+        let mut top = i32::MAX;
+        let mut bottom = i32::MIN;
+        for glyph in line.glyphs {
+            let physical = glyph.physical((x, 0.0), scale);
+            let ink = self.glyphs.entry(physical.cache_key).or_insert_with(|| {
+                let image = rasterizer.get_image_uncached(fonts, physical.cache_key)?;
+                let placement = image.placement;
+                (placement.height > 0).then_some((-placement.top, placement.height as i32))
+            });
+            if let Some((offset, height)) = *ink {
+                let glyph_offset = (glyph.y - glyph.y_offset * glyph.font_size) * scale;
+                let y = baseline + (glyph_offset + 0.5).floor() as i32 + offset;
+                top = top.min(y);
+                bottom = bottom.max(y + height);
+            }
+        }
+        (top < bottom).then(|| (top + bottom) as f32 * 0.5)
+    }
+}
+
 fn prepare(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -441,6 +490,7 @@ fn prepare(
     sections: &[Text],
     layer_bounds: Rectangle,
     layer_transformation: Transformation,
+    mut ink_metrics: Option<&mut InkMetrics>,
 ) -> Result<(), cryoglyph::PrepareError> {
     let mut font_system = font_system().write().expect("Write font system");
     let font_system = font_system.raw();
@@ -493,13 +543,22 @@ fn prepare(
         })
         .collect();
 
+    let mut rasterizer = cryoglyph::SwashCache::new();
+    if let Some(metrics) = &mut ink_metrics
+        && metrics.glyphs.len() > 4096
+    {
+        metrics.glyphs.clear();
+    }
+
     let text_areas = sections
         .iter()
         .zip(allocations.iter())
         .filter_map(|(section, allocation)| {
+            let mut center_offset = None;
             let (buffer, hint_factor, position, color, clip_bounds, transformation) = match section
             {
                 Text::Paragraph {
+                    paragraph: weak,
                     position,
                     color,
                     clip_bounds,
@@ -511,6 +570,10 @@ fn prepare(
                     let Some(Allocation::Paragraph(paragraph)) = allocation else {
                         return None;
                     };
+
+                    if weak.align_y == alignment::Vertical::Center {
+                        center_offset = Some(weak.min_bounds.height / 2.0);
+                    }
 
                     (
                         paragraph.buffer(),
@@ -567,7 +630,11 @@ fn prepare(
 
                     position.y = match align_y {
                         alignment::Vertical::Top => position.y,
-                        alignment::Vertical::Center => position.y - entry.min_bounds.height / 2.0,
+                        alignment::Vertical::Center => {
+                            let offset = entry.min_bounds.height / 2.0;
+                            center_offset = Some(offset);
+                            position.y - offset
+                        }
                         alignment::Vertical::Bottom => position.y - entry.min_bounds.height,
                     };
 
@@ -625,6 +692,17 @@ fn prepare(
                 scale /= hint_factor;
             }
 
+            if let (Some(offset), Some(metrics)) = (center_offset, ink_metrics.as_deref_mut())
+                && let Some(center) =
+                    metrics.center_y(buffer, font_system, &mut rasterizer, position.x, scale)
+            {
+                // Cryoglyph truncates the glyph origin separately from the rounded baseline.
+                let logical_to_pixels =
+                    transformation.scale_factor() * layer_transformation.scale_factor();
+                let origin = (position.y + offset * logical_to_pixels - center).round();
+                position.y = origin + 0.5_f32.copysign(origin);
+            }
+
             Some(cryoglyph::TextArea {
                 text: buffer.layout_runs(),
                 left: position.x,
@@ -638,7 +716,8 @@ fn prepare(
                 },
                 default_color: to_color(color),
             })
-        });
+        })
+        .collect::<Vec<_>>();
 
     renderer.prepare(
         device,
@@ -648,6 +727,6 @@ fn prepare(
         atlas,
         viewport,
         text_areas,
-        &mut cryoglyph::SwashCache::new(),
+        &mut rasterizer,
     )
 }

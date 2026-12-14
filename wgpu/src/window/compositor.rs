@@ -226,10 +226,8 @@ impl Compositor {
 
         #[cfg(not(target_arch = "wasm32"))]
         let limits = limits.into_iter().map(|limits| wgpu::Limits {
-            // The window device is also used by the CHUNITHM field model pipeline.
-            max_bind_groups: 6,
+            // Only the field model's sampled textures exceed the default limits.
             max_sampled_textures_per_shader_stage: 29,
-            max_samplers_per_shader_stage: 22,
             ..limits
         });
 
